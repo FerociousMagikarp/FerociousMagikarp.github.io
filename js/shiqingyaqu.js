@@ -36,12 +36,26 @@
         { col: 0, row: 6 }, { col: 2, row: 6 }, { col: 4, row: 6 }, { col: 6, row: 6 }, { col: 8, row: 6 }
     ];
 
+    // 编辑模式下每种棋子的最大数量（按红黑双方分别计算）
+    const PIECE_MAX_COUNTS = { K: 1, A: 2, B: 2, N: 2, R: 2, C: 2, P: 5 };
+    const PIECE_TYPE_ORDER = ['K', 'A', 'B', 'N', 'R', 'C', 'P'];
+
+    // 士、相/象在棋盘上所有可能出现的位置（用 "列,行" 表示）
+    const RED_ADVISOR_SQUARES = new Set(['3,9', '5,9', '4,8', '3,7', '5,7']);
+    const BLACK_ADVISOR_SQUARES = new Set(['3,0', '5,0', '4,1', '3,2', '5,2']);
+    const RED_ELEPHANT_SQUARES = new Set(['2,9', '6,9', '0,7', '4,7', '8,7', '2,5', '6,5']);
+    const BLACK_ELEPHANT_SQUARES = new Set(['2,0', '6,0', '0,2', '4,2', '8,2', '2,4', '6,4']);
+
     // ============ DOM 元素 ============
     const canvas = document.getElementById('boardCanvas');
     const ctx = canvas.getContext('2d');
     const gameIdInput = document.getElementById('gameIdInput');
-    const gameSelect = document.getElementById('gameSelect');
+    const gameSelectTrigger = document.getElementById('gameSelectTrigger');
+    const gameSelectLabel = document.getElementById('gameSelectLabel');
+    const gameSelectMenu = document.getElementById('gameSelectMenu');
     const movesListEl = document.getElementById('movesList');
+    const editPieceMenu = document.getElementById('editPieceMenu');
+    const editModeIndicator = document.getElementById('editModeIndicator');
 
     // ============ 状态 ============
     let boardTexture = null;
@@ -60,6 +74,8 @@
     let currentTurn = 'red';    // 当前轮到哪一方走棋 'red' 或 'black'
     let lastMove = null;   // 记录最近一次走棋的 move 对象 { fromCol, fromRow, toCol, toRow }
     let undoStack = [];   // 存储自由走棋前的快照 { boardState, currentFen, currentTurn, currentStepIndex, lastMove }
+    let editMode = false;   // 是否处于编辑模式
+    let editMenuTarget = null;  // 棋子选择菜单对应的空位 { col, row }
 
     // ============ 坐标转换 ============
     function colToX(col) { return MARGIN_X + col * CELL_SIZE; }
@@ -135,6 +151,7 @@
             }
         } catch (err) {
             console.error('加载 shiqingyaqu.json 失败:', err);
+            gameSelectLabel.textContent = '加载失败';
             // 降级：保留原有的前10个选项（无则忽略）
         }
     }
@@ -156,17 +173,52 @@
     }
 
     function populateGameSelect() {
-        gameSelect.innerHTML = ''; // 清空
+        gameSelectMenu.innerHTML = ''; // 清空
         allGames.forEach(game => {
-            const option = document.createElement('option');
-            option.value = game.id;
+            const option = document.createElement('div');
+            option.className = 'game-select-option';
+            option.setAttribute('role', 'option');
+            option.setAttribute('aria-selected', 'false');
+            option.tabIndex = -1;
+            option.dataset.id = game.id;
             option.textContent = `${String(game.id).padStart(3, '0')} - ${game.name}`;
-            gameSelect.appendChild(option);
+            gameSelectMenu.appendChild(option);
         });
-        // 默认选中第一个
+        closeGameSelectMenu();
         if (allGames.length > 0) {
-            gameSelect.selectedIndex = 0;
+            updateGameSelectDisplay(allGames[0].id);
+        } else {
+            gameSelectLabel.textContent = '暂无局面';
         }
+    }
+
+    // ============ 局面下拉框 ============
+    function updateGameSelectDisplay(id) {
+        const numId = parseInt(id, 10);
+        let selectedEl = null;
+        gameSelectMenu.querySelectorAll('.game-select-option').forEach(option => {
+            const selected = parseInt(option.dataset.id, 10) === numId;
+            option.setAttribute('aria-selected', selected ? 'true' : 'false');
+            if (selected) selectedEl = option;
+        });
+        gameSelectLabel.textContent = selectedEl ? selectedEl.textContent : '';
+    }
+
+    function openGameSelectMenu() {
+        if (!gameSelectMenu.children.length) return;
+        gameSelectMenu.hidden = false;
+        gameSelectTrigger.setAttribute('aria-expanded', 'true');
+        const selected = gameSelectMenu.querySelector('.game-select-option[aria-selected="true"]') ||
+            gameSelectMenu.firstElementChild;
+        if (selected) {
+            selected.focus({ preventScroll: true });
+            selected.scrollIntoView({ block: 'nearest' });
+        }
+    }
+
+    function closeGameSelectMenu() {
+        gameSelectMenu.hidden = true;
+        gameSelectTrigger.setAttribute('aria-expanded', 'false');
     }
 
     // ============ FEN 解析 ============
@@ -297,6 +349,275 @@
             state = applyMoveToState(state, move);
         }
         return state;
+    }
+
+    // ============ 编辑模式 ============
+    function countPiecesOnBoard(pieceCode) {
+        let count = 0;
+        for (let r = 0; r < ROWS; r++) {
+            for (let c = 0; c < COLS; c++) {
+                if (boardState[r][c] === pieceCode) count++;
+            }
+        }
+        return count;
+    }
+
+    // 判断某种棋子是否允许放在指定交叉点
+    function isLegalPlacementSquare(pieceCode, col, row) {
+        const type = pieceCode.toUpperCase();
+        const isRed = isRedPiece(pieceCode);
+        const inPalace = col >= 3 && col <= 5 &&
+            (isRed ? (row >= 7 && row <= 9) : (row >= 0 && row <= 2));
+        const squareKey = `${col},${row}`;
+
+        if (type === 'K') return inPalace;      // 将帅只能在九宫内
+        if (type === 'A') {                     // 士只能在九宫内的五个斜线点
+            return (isRed ? RED_ADVISOR_SQUARES : BLACK_ADVISOR_SQUARES).has(squareKey);
+        }
+        if (type === 'B') {                     // 相/象只能在己方的七个固定点
+            return (isRed ? RED_ELEPHANT_SQUARES : BLACK_ELEPHANT_SQUARES).has(squareKey);
+        }
+        if (type === 'P') {                     // 兵/卒在己方时只能是初始位置或前进一步的位置
+            if (isRed) {
+                if (row > 6) return false;      // 红兵不能退到己方后三线
+                if (row <= 4) return true;      // 过河后可以在对方半场任意位置
+                return col % 2 === 0;           // 己方时只能是初始列（偶数列）
+            } else {
+                if (row < 3) return false;      // 黑卒不能退到己方后三线
+                if (row >= 5) return true;      // 过河后可以在对方半场任意位置
+                return col % 2 === 0;           // 己方时只能是初始列（偶数列）
+            }
+        }
+        return true;
+    }
+
+    // 获取某个空位当前可以放置的全部棋子代码（包含颜色）
+    function getEditablePieceCodes(col, row) {
+        const result = [];
+        [true, false].forEach(isRed => {
+            PIECE_TYPE_ORDER.forEach(type => {
+                const code = isRed ? type : type.toLowerCase();
+                if (countPiecesOnBoard(code) >= PIECE_MAX_COUNTS[type]) return;
+                if (!isLegalPlacementSquare(code, col, row)) return;
+                result.push(code);
+            });
+        });
+        return result;
+    }
+
+    function updateEditModeUI() {
+        if (editModeIndicator) editModeIndicator.hidden = !editMode;
+        const container = canvas.parentElement;
+        if (container) container.classList.toggle('edit-mode', editMode);
+    }
+
+    function enterEditMode() {
+        if (editMode) return;
+        editMode = true;
+        selectedPos = null;
+        closeEditPieceMenu();
+        closeGameSelectMenu();
+        if (document.activeElement && document.activeElement.closest &&
+            document.activeElement.closest('.select-wrapper')) {
+            document.activeElement.blur();
+        }
+
+        // 编辑期间不再显示棋谱，也不允许回退到棋谱状态
+        moveTreeRoot = null;
+        currentPath = [];
+        currentStepIndex = -1;
+        lastMove = null;
+        undoStack.length = 0;
+
+        updateEditModeUI();
+        renderMovesList();
+        renderVariations();
+        if (resourcesReady) drawBoard();
+    }
+
+    function exitEditMode() {
+        if (!editMode) return;
+        editMode = false;
+        selectedPos = null;
+        closeEditPieceMenu();
+        // 退出后以当前盘面作为新的起点，Backspace 只能撤回到这里
+        undoStack.length = 0;
+        initialBoardState = cloneBoardState(boardState);
+        initialTurn = currentTurn;
+        currentStepIndex = -1;
+        lastMove = null;
+        currentFen = boardStateToFen(boardState);
+
+        updateEditModeUI();
+        renderMovesList();
+        renderVariations();
+        if (resourcesReady) drawBoard();
+    }
+
+    function toggleEditMode() {
+        if (editMode) {
+            exitEditMode();
+        } else {
+            enterEditMode();
+        }
+    }
+
+    function deleteSelectedEditPiece() {
+        if (!editMode || !selectedPos) return;
+        const piece = boardState[selectedPos.row][selectedPos.col];
+        if (!piece || piece.toUpperCase() === 'K') return;   // 将帅不允许删除
+
+        boardState[selectedPos.row][selectedPos.col] = null;
+        selectedPos = null;
+        closeEditPieceMenu();
+        currentFen = boardStateToFen(boardState);
+        if (resourcesReady) drawBoard();
+    }
+
+    function createEditPieceButton(code, isRed) {
+        const button = document.createElement('button');
+        button.type = 'button';
+        button.className = `edit-piece-option ${isRed ? 'red' : 'black'}`;
+        button.dataset.code = code;
+        button.textContent = getPieceChar(code);
+        button.title = `${isRed ? '红方' : '黑方'}${getPieceChar(code)}`;
+        button.setAttribute('aria-label', button.title);
+        return button;
+    }
+
+    function positionEditPieceMenu(col, row) {
+        if (!editPieceMenu) return;
+        const container = canvas.parentElement;
+        if (!container) return;
+
+        const canvasRect = canvas.getBoundingClientRect();
+        const containerRect = container.getBoundingClientRect();
+        const scale = canvasRect.width / canvas.width;
+        const centerX = canvasRect.left - containerRect.left + colToX(col) * scale;
+        const centerY = canvasRect.top - containerRect.top + rowToY(row) * scale;
+        const menuWidth = editPieceMenu.offsetWidth;
+        const menuHeight = editPieceMenu.offsetHeight;
+        const gap = 8;
+        const edgePadding = 4;
+
+        let left = centerX - menuWidth / 2;
+        left = Math.max(edgePadding, Math.min(left, containerRect.width - menuWidth - edgePadding));
+
+        let top = centerY + PIECE_RADIUS * scale + gap;
+        if (top + menuHeight > containerRect.height - edgePadding) {
+            const above = centerY - PIECE_RADIUS * scale - gap - menuHeight;
+            if (above >= edgePadding) top = above;
+        }
+        top = Math.max(edgePadding, Math.min(top, containerRect.height - menuHeight - edgePadding));
+
+        editPieceMenu.style.left = `${left}px`;
+        editPieceMenu.style.top = `${top}px`;
+    }
+
+    function openEditPieceMenu(col, row) {
+        if (!editPieceMenu || !editMode) return;
+        editMenuTarget = { col, row };
+        const codes = getEditablePieceCodes(col, row);
+        editPieceMenu.innerHTML = '';
+
+        if (!codes.length) {
+            const empty = document.createElement('div');
+            empty.className = 'edit-piece-empty';
+            empty.textContent = '此位置没有可放置的棋子';
+            editPieceMenu.appendChild(empty);
+        } else {
+            [{ isRed: true, title: '红方' }, { isRed: false, title: '黑方' }].forEach(groupInfo => {
+                const groupCodes = codes.filter(code => isRedPiece(code) === groupInfo.isRed);
+                if (!groupCodes.length) return;
+
+                const group = document.createElement('div');
+                group.className = 'edit-piece-group';
+                const title = document.createElement('div');
+                title.className = 'edit-piece-group-title';
+                title.textContent = groupInfo.title;
+                group.appendChild(title);
+
+                const options = document.createElement('div');
+                options.className = 'edit-piece-options';
+                groupCodes.forEach(code => {
+                    options.appendChild(createEditPieceButton(code, groupInfo.isRed));
+                });
+                group.appendChild(options);
+                editPieceMenu.appendChild(group);
+            });
+        }
+
+        editPieceMenu.hidden = false;
+        positionEditPieceMenu(col, row);
+        if (resourcesReady) drawBoard();
+    }
+
+    function closeEditPieceMenu() {
+        if (!editPieceMenu) return;
+        const hadTarget = editMenuTarget !== null;
+        editPieceMenu.hidden = true;
+        editPieceMenu.innerHTML = '';
+        editMenuTarget = null;
+        // 移除空位上的编辑目标标记
+        if (hadTarget && resourcesReady) drawBoard();
+    }
+
+    function placePieceFromEditMenu(code) {
+        if (!editMode || !editMenuTarget) return;
+        const { col, row } = editMenuTarget;
+        if (boardState[row][col]) return;
+        // 菜单打开期间盘面理论上不会变化，这里再校验一次避免出现非法棋子
+        if (!getEditablePieceCodes(col, row).includes(code)) return;
+
+        boardState[row][col] = code;
+        selectedPos = null;
+        currentFen = boardStateToFen(boardState);
+        closeEditPieceMenu();
+        if (resourcesReady) drawBoard();
+    }
+
+    function handleEditModeBoardClick(col, row) {
+        closeEditPieceMenu();
+        const clickedPiece = boardState[row][col];
+
+        if (selectedPos) {
+            // 点击已选中的棋子：取消选中
+            if (selectedPos.col === col && selectedPos.row === row) {
+                selectedPos = null;
+                drawBoard();
+                return;
+            }
+
+            // 点击空位：编辑模式下只要该棋子能出现在目标位置就移动过去
+            if (!clickedPiece) {
+                const fromCol = selectedPos.col;
+                const fromRow = selectedPos.row;
+                const piece = boardState[fromRow][fromCol];
+                if (piece && isLegalPlacementSquare(piece, col, row)) {
+                    boardState = applyMoveToState(boardState, {
+                        fromCol, fromRow, toCol: col, toRow: row
+                    });
+                    currentFen = boardStateToFen(boardState);
+                    selectedPos = null;
+                    drawBoard();
+                }
+                return;
+            }
+
+            // 点击另一枚棋子：切换选中
+            selectedPos = { col, row };
+            drawBoard();
+            return;
+        }
+
+        if (clickedPiece) {
+            selectedPos = { col, row };
+            drawBoard();
+            return;
+        }
+
+        // 空位且未选中棋子：弹出可放置的棋子菜单
+        openEditPieceMenu(col, row);
     }
 
     function getPieceChar(pieceCode) {
@@ -436,6 +757,39 @@
     function getTurnForStep(step) {
         if (step <= 0) return initialTurn;
         return (step % 2 === 1) ? initialTurn : (initialTurn === 'red' ? 'black' : 'red');
+    }
+
+    // 沿当前谱着路径前进到下一着（停在最后一着）
+    function advanceToNextMove() {
+        if (currentStepIndex < 0 || !currentPath.length) return false;
+        const nextIndex = currentStepIndex + 1;
+        if (nextIndex >= currentPath.length) return false;
+        const nextNode = currentPath[nextIndex];
+        if (!nextNode) return false;
+
+        currentStepIndex = nextIndex;
+        selectedPos = null;
+        lastMove = nextNode.move;
+        currentTurn = getTurnForStep(currentStepIndex + 1);
+        undoStack.length = 0;
+        applyCurrentStepToBoard();
+        renderMovesList();
+        renderVariations();
+        return true;
+    }
+
+    // 没有自由走棋可撤销时，沿当前谱着路径退回上一着（可以一直退到开始位置）
+    function stepBackToPreviousMove() {
+        if (currentStepIndex <= 0 || currentStepIndex >= currentPath.length) return false;
+        currentStepIndex -= 1;
+        selectedPos = null;
+        const node = currentPath[currentStepIndex];
+        lastMove = node && node.move ? node.move : null;
+        currentTurn = getTurnForStep(currentStepIndex + 1);
+        applyCurrentStepToBoard();
+        renderMovesList();
+        renderVariations();
+        return true;
     }
 
     function moveToNotation(stateBeforeMove, move, isRedTurn) {
@@ -801,6 +1155,17 @@
             );
         }
 
+        // ========== 绘制编辑模式下待放置棋子的空位标记（绿色四角矩形）==========
+        if (editMode && editMenuTarget) {
+            drawCornerMarker(
+                editMenuTarget.col, editMenuTarget.row,
+                '#2ECC71',                      // 绿色
+                14,
+                4.0,
+                'rgba(46, 204, 113, 0.7)'
+            );
+        }
+
         // 棋子
         for (let r = 0; r < ROWS; r++) {
             for (let c = 0; c < COLS; c++) {
@@ -966,6 +1331,7 @@
             currentTurn = 'red';
             selectedPos = null;
             lastMove = null;
+            undoStack.length = 0;   // 点击“开始”清空撤销栈
             applyCurrentStepToBoard();
             renderMovesList();
             renderVariations();
@@ -1016,6 +1382,7 @@
                     currentTurn = getTurnForStep(currentStepIndex + 1);
                     selectedPos = null;  // 清除选中状态
                     lastMove = round.red.move; 
+                    undoStack.length = 0;   // 点击主线红方着法清空撤销栈
                     applyCurrentStepToBoard();
                     renderMovesList();
                     renderVariations();
@@ -1048,6 +1415,7 @@
                     currentTurn = getTurnForStep(currentStepIndex + 1);
                     selectedPos = null;
                     lastMove = round.black.move;
+                    undoStack.length = 0;   // 点击主线黑方着法清空撤销栈
                     applyCurrentStepToBoard();
                     renderMovesList();
                     renderVariations();
@@ -1126,6 +1494,7 @@
                 currentPath = newPath;
                 currentStepIndex = currentPath.indexOf(child);
                 lastMove = child.move;
+                undoStack.length = 0;   // 点击变着清空撤销栈
                 applyCurrentStepToBoard();
                 renderMovesList();
                 renderVariations();
@@ -1135,8 +1504,16 @@
     }
 
     function initGame(game) {
+        // 重新选择棋局时退出编辑模式，并恢复着法列表与变着
+        if (editMode) {
+            editMode = false;
+            selectedPos = null;
+            closeEditPieceMenu();
+            updateEditModeUI();
+        }
         lastMove = null;
         selectedPos = null;
+        undoStack.length = 0;   // 切换棋局时清空撤销栈
         
         currentGame = game;
         parseFen(game.fen);
@@ -1169,13 +1546,9 @@
         }
         // 更新输入框
         gameIdInput.value = numId;
-        // 更新下拉框选中项
-        for (let i = 0; i < gameSelect.options.length; i++) {
-            if (parseInt(gameSelect.options[i].value, 10) === numId) {
-                gameSelect.selectedIndex = i;
-                break;
-            }
-        }
+        // 更新下拉框显示
+        updateGameSelectDisplay(numId);
+        closeGameSelectMenu();
         if (gamesLoaded && allGames.length > 0) {
             const game = allGames.find(g => g.id === numId);
             if (game) {
@@ -1207,9 +1580,88 @@
         }
     });
 
-    gameSelect.addEventListener('change', function() {
-        const val = parseInt(this.value, 10);
-        if (val >= 1 && val <= 550) switchToGame(val);
+    gameSelectTrigger.addEventListener('click', function() {
+        if (gameSelectMenu.hidden) {
+            openGameSelectMenu();
+        } else {
+            closeGameSelectMenu();
+        }
+    });
+
+    gameSelectTrigger.addEventListener('keydown', function(e) {
+        if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+            e.preventDefault();
+            if (gameSelectMenu.hidden) openGameSelectMenu();
+        }
+    });
+
+    gameSelectMenu.addEventListener('click', function(e) {
+        const optionEl = e.target.closest('.game-select-option');
+        if (!optionEl) return;
+        switchToGame(parseInt(optionEl.dataset.id, 10));
+        gameSelectTrigger.focus();
+    });
+
+    gameSelectMenu.addEventListener('keydown', function(e) {
+        if (e.key === 'Escape') {
+            e.preventDefault();
+            closeGameSelectMenu();
+            gameSelectTrigger.focus();
+            return;
+        }
+        if (e.key === 'Tab') {
+            closeGameSelectMenu();
+            return;
+        }
+        const options = Array.from(gameSelectMenu.querySelectorAll('.game-select-option'));
+        if (!options.length) return;
+        const currentIndex = options.indexOf(document.activeElement);
+        let nextIndex = currentIndex;
+        if (e.key === 'ArrowDown') nextIndex = Math.min(options.length - 1, currentIndex + 1);
+        else if (e.key === 'ArrowUp') nextIndex = Math.max(0, currentIndex - 1);
+        else if (e.key === 'Home') nextIndex = 0;
+        else if (e.key === 'End') nextIndex = options.length - 1;
+        else if (e.key === 'Enter' || e.key === ' ') {
+            e.preventDefault();
+            if (currentIndex >= 0) {
+                switchToGame(parseInt(options[currentIndex].dataset.id, 10));
+                gameSelectTrigger.focus();
+            }
+            return;
+        } else {
+            return;
+        }
+        e.preventDefault();
+        const next = options[nextIndex];
+        if (next) {
+            next.focus({ preventScroll: true });
+            next.scrollIntoView({ block: 'nearest' });
+        }
+    });
+
+    document.addEventListener('click', function(e) {
+        if (gameSelectMenu.hidden) return;
+        if (!e.target.closest('.select-wrapper')) closeGameSelectMenu();
+    });
+
+    if (editPieceMenu) {
+        editPieceMenu.addEventListener('click', function(e) {
+            if (!editMode) return;
+            const option = e.target.closest('.edit-piece-option');
+            if (!option) return;
+            placePieceFromEditMenu(option.dataset.code);
+        });
+    }
+
+    document.addEventListener('click', function(e) {
+        if (!editPieceMenu || editPieceMenu.hidden) return;
+        // 画布上的点击由画布事件处理（可能需要重新打开菜单）
+        if (editPieceMenu.contains(e.target) || canvas.contains(e.target)) return;
+        closeEditPieceMenu();
+    });
+
+    window.addEventListener('resize', function() {
+        if (editPieceMenu && !editPieceMenu.hidden) closeEditPieceMenu();
     });
 
     canvas.addEventListener('click', function(e) {
@@ -1221,6 +1673,11 @@
         const col = xToCol(canvasX);
         const row = yToRow(canvasY);
         if (col < 0 || col >= COLS || row < 0 || row >= ROWS) return;
+
+        if (editMode) {
+            handleEditModeBoardClick(col, row);
+            return;
+        }
 
         const clickedPiece = boardState[row][col];
 
@@ -1324,21 +1781,57 @@
         const activeTag = document.activeElement && document.activeElement.tagName;
         if (activeTag === 'INPUT' || activeTag === 'TEXTAREA') return;
 
+        // 按 E 键进入/退出编辑模式
+        if ((e.key === 'e' || e.key === 'E') && !e.ctrlKey && !e.altKey && !e.metaKey) {
+            if (e.repeat) return;
+            e.preventDefault();
+            toggleEditMode();
+            return;
+        }
+
+        // 编辑模式下 Delete 删除选中的棋子（将帅除外）
+        if (editMode && e.key === 'Delete') {
+            e.preventDefault();
+            deleteSelectedEditPiece();
+            return;
+        }
+
+        // 编辑模式下 Esc 关闭棋子选择菜单
+        if (editMode && e.key === 'Escape' && editPieceMenu && !editPieceMenu.hidden) {
+            e.preventDefault();
+            closeEditPieceMenu();
+            return;
+        }
+
+        // 下拉框获得焦点时不触发棋盘回退
+        if (document.activeElement && document.activeElement.closest &&
+            document.activeElement.closest('.select-wrapper')) return;
+
+        // 按 Enter 前进到下一着谱着
+        if (e.key === 'Enter' && !e.ctrlKey && !e.altKey && !e.metaKey) {
+            if (advanceToNextMove()) e.preventDefault();
+            return;
+        }
+
         if (e.key === 'Backspace' && !e.ctrlKey && !e.altKey && !e.metaKey) {
             e.preventDefault();   // 防止浏览器后退
-            if (undoStack.length === 0) return;
+            if (undoStack.length > 0) {
+                const snapshot = undoStack.pop();
+                boardState = snapshot.boardState;
+                currentFen = snapshot.currentFen;
+                currentTurn = snapshot.currentTurn;
+                currentStepIndex = snapshot.currentStepIndex;
+                lastMove = snapshot.lastMove;
+                selectedPos = null;
 
-            const snapshot = undoStack.pop();
-            boardState = snapshot.boardState;
-            currentFen = snapshot.currentFen;
-            currentTurn = snapshot.currentTurn;
-            currentStepIndex = snapshot.currentStepIndex;
-            lastMove = snapshot.lastMove;
-            selectedPos = null;
+                if (resourcesReady) drawBoard();
+                renderMovesList();
+                renderVariations();
+                return;
+            }
 
-            if (resourcesReady) drawBoard();
-            renderMovesList();
-            renderVariations();
+            // 没有自由走棋可撤销时，继续沿谱着路径退回到开始位置
+            stepBackToPreviousMove();
         }
     });
 
